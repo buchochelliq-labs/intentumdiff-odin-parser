@@ -318,7 +318,17 @@ fn convert(
     // collapsed into its argument (core playground sweep: an unchanged `add(3, 4)` read as
     // inserted once `fmt.println(add(3, 4))` gained a second argument).
     if node.node_type == "call_expression" {
-        if let Some(callee) = node.children.iter().find(|c| !is_trivia(&c.node_type)) {
+        // `#force_inline add(3, 4)`: the grammar's `function` is a tag then the identifier; the
+        // identifier is the callee. A bare tag (`#config(...)`) is its own callee.
+        let mut parts = node.children.iter().filter(|c| !is_trivia(&c.node_type));
+        let first = parts.next();
+        let callee = match (first, parts.next()) {
+            (Some(tag), Some(name)) if tag.node_type == "tag" && name.node_type == "identifier" => {
+                Some(name)
+            }
+            _ => first,
+        };
+        if let Some(callee) = callee {
             let label = source_text_of(callee);
             if !label.is_empty() && label != "(" {
                 let builder = SemanticNodeBuilder::new(
@@ -869,6 +879,16 @@ mod tests {
             .collect();
         // The grammar nests `println(...)` under `fmt.`, so the call itself names `println`.
         assert_eq!(labels, vec!["println", "add", "greet"], "{v}");
+        // A call-site tag is not the callee (Codex review on #9).
+        let tagged = "package p\nmain :: proc() {\n\t#force_inline add(3, 4)\n\t#force_inline mul(3, 4)\n}\n";
+        let mut tagged_calls = Vec::new();
+        let tagged_tree = tree(tagged);
+        collect(&tagged_tree, "call_expression", &mut tagged_calls);
+        let tagged_labels: Vec<&str> = tagged_calls
+            .iter()
+            .map(|c| c["label"].as_str().unwrap())
+            .collect();
+        assert_eq!(tagged_labels, vec!["add", "mul"]);
         // The callee is part of the call's identity.
         let other = src.replace("add(3, 4)", "multiply(3, 4)");
         assert_ne!(proc_hash(src, "main"), proc_hash(&other, "main"));
