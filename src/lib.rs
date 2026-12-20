@@ -313,6 +313,28 @@ fn convert(
         .collect();
     // Keep an operator's enclosing expression so the `operator` leaf stays under its
     // operator-bearing parent (the host's contract), rather than collapsing onto it.
+    // A call names its callee (`fmt.println`, `add`): identifiers carry no node of their own,
+    // so an unlabelled call matched any other call of the same shape, and a one-argument call
+    // collapsed into its argument (core playground sweep: an unchanged `add(3, 4)` read as
+    // inserted once `fmt.println(add(3, 4))` gained a second argument).
+    if node.node_type == "call_expression" {
+        if let Some(callee) = node.children.iter().find(|c| !is_trivia(&c.node_type)) {
+            let label = source_text_of(callee);
+            if !label.is_empty() && label != "(" {
+                let builder = SemanticNodeBuilder::new(
+                    id_prefix,
+                    node.node_type.clone(),
+                    label,
+                    node.start_line,
+                    node.start_col,
+                    node.end_line,
+                    node.end_col,
+                    hash,
+                );
+                return Some(builder.children(children).build());
+            }
+        }
+    }
     let has_operator = children.iter().any(|c| c.node_type == OPERATOR_NODE_TYPE);
     if children.len() == 1 && !has_operator {
         return Some(children.into_iter().next().unwrap());
@@ -337,6 +359,33 @@ fn convert(
 /// token (`+`, `..<`, `or_else`). Matches the host contract in core's `operator_tokens.rs`
 /// (core #229/#230), so the host recognises guest-emitted operators and skips its source
 /// recovery.
+/// The source text of a CST subtree: its leaves joined, with a space only where the source
+/// had one between them (same line, gap in columns).
+fn source_text_of(node: &CstNode) -> String {
+    fn leaves<'a>(node: &'a CstNode, out: &mut Vec<&'a CstNode>) {
+        if node.children.is_empty() {
+            out.push(node);
+        }
+        for child in &node.children {
+            leaves(child, out);
+        }
+    }
+    let mut parts = Vec::new();
+    leaves(node, &mut parts);
+    let mut text = String::new();
+    let mut prev: Option<&CstNode> = None;
+    for leaf in parts {
+        if let Some(p) = prev {
+            if p.end_line != leaf.start_line || p.end_col != leaf.start_col {
+                text.push(' ');
+            }
+        }
+        text.push_str(leaf.text_or_empty());
+        prev = Some(leaf);
+    }
+    text.trim().to_string()
+}
+
 const OPERATOR_NODE_TYPE: &str = "operator";
 
 /// Odin's word-spelled operators (tree-sitter keeps them as anonymous tokens).
@@ -512,7 +561,9 @@ fn parse_source(source: &str) -> Result<CstNode, String> {
         .ok_or_else(|| "Parse failed".to_string())?;
     let depth = tree_depth(tree.root_node());
     if depth > MAX_TREE_DEPTH {
-        return Err(format!("Odin syntax tree nests {depth} levels deep (limit {MAX_TREE_DEPTH})"));
+        return Err(format!(
+            "Odin syntax tree nests {depth} levels deep (limit {MAX_TREE_DEPTH})"
+        ));
     }
     Ok(node_to_cst(tree.root_node(), source.as_bytes()))
 }
@@ -805,6 +856,24 @@ mod tests {
         assert_ne!(proc_hash(src, "f"), proc_hash(&closed, "f"));
     }
 
+    /// Core playground sweep: calls carry their callee, and a one-argument call is still a call.
+    #[test]
+    fn calls_are_labelled_by_their_callee() {
+        let src = "package p\nmain :: proc() {\n\tfmt.println(add(3, 4))\n\tgreet(\"World\")\n}\n";
+        let v = tree(src);
+        let mut calls = Vec::new();
+        collect(&v, "call_expression", &mut calls);
+        let labels: Vec<String> = calls
+            .iter()
+            .map(|c| c["label"].as_str().unwrap().to_string())
+            .collect();
+        // The grammar nests `println(...)` under `fmt.`, so the call itself names `println`.
+        assert_eq!(labels, vec!["println", "add", "greet"], "{v}");
+        // The callee is part of the call's identity.
+        let other = src.replace("add(3, 4)", "multiply(3, 4)");
+        assert_ne!(proc_hash(src, "main"), proc_hash(&other, "main"));
+    }
+
     #[test]
     fn identity_output_is_deterministic() {
         assert_eq!(process_impl(PLUS), process_impl(PLUS));
@@ -902,14 +971,24 @@ mod depth_limit_tests {
 
     #[test]
     fn deeply_nested_input_is_an_error_not_a_stack_overflow() {
-        for input in ["[".repeat(5_000), "(".repeat(5_000), "{".repeat(5_000), "- ".repeat(5_000), "x\n".repeat(5_000)] {
+        for input in [
+            "[".repeat(5_000),
+            "(".repeat(5_000),
+            "{".repeat(5_000),
+            "- ".repeat(5_000),
+            "x\n".repeat(5_000),
+        ] {
             let out = process_impl(&input);
             serde_json::from_str::<serde_json::Value>(&out).expect("valid JSON");
         }
         for (open, close) in [("[", "]"), ("(", ")"), ("{", "}")] {
             let balanced = format!("{}{}", open.repeat(5_000), close.repeat(5_000));
             let out = process_impl(&balanced);
-            assert!(json_depth(&out) <= MAX_OUTPUT_JSON_DEPTH, "{open}: depth {}", json_depth(&out));
+            assert!(
+                json_depth(&out) <= MAX_OUTPUT_JSON_DEPTH,
+                "{open}: depth {}",
+                json_depth(&out)
+            );
             if let Some(message) = error_of(&out) {
                 assert!(!message.is_empty());
             }
@@ -920,7 +999,11 @@ mod depth_limit_tests {
     fn output_the_host_cannot_read_is_an_error_envelope() {
         let input = format!("{}{}", "[{".repeat(128), "}]".repeat(128));
         let out = process_impl(&input);
-        assert!(json_depth(&out) <= MAX_OUTPUT_JSON_DEPTH, "depth {}", json_depth(&out));
+        assert!(
+            json_depth(&out) <= MAX_OUTPUT_JSON_DEPTH,
+            "depth {}",
+            json_depth(&out)
+        );
     }
 
     #[test]
