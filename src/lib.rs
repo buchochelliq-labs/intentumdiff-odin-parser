@@ -311,6 +311,21 @@ fn convert(
             )
         })
         .collect();
+    // What the grammar could not read stays in the tree, whatever is in it, so that the host can
+    // mark it and does not take the file for fully read.
+    if node.node_type == "ERROR" {
+        let builder = SemanticNodeBuilder::new(
+            id_prefix,
+            node.node_type.clone(),
+            node.text_or_empty().to_string(),
+            node.start_line,
+            node.start_col,
+            node.end_line,
+            node.end_col,
+            hash,
+        );
+        return Some(builder.children(children).build());
+    }
     // Keep an operator's enclosing expression so the `operator` leaf stays under its
     // operator-bearing parent (the host's contract), rather than collapsing onto it.
     // A call names its callee (`fmt.println`, `add`): identifiers carry no node of their own,
@@ -478,7 +493,8 @@ fn node_to_cst(node: tree_sitter::Node<'_>, source: &[u8]) -> CstNode {
     };
 
     CstNode {
-        node_type: node.kind().to_string(),
+        // A token that the grammar expected and did not find is an error too.
+        node_type: if node.is_missing() { "ERROR" } else { node.kind() }.to_string(),
         named: node.is_named(),
         text,
         start_line: node.start_position().row as u32,
@@ -742,6 +758,24 @@ mod tests {
     fn process_impl_whitespace_returns_valid_json() {
         let out = process_impl("   \n  ");
         t::assert_valid_json(&out, "process(whitespace)");
+    }
+
+    /// What the grammar could not read is in the tree. A file with an error looked fully read.
+    #[test]
+    fn an_error_stays_in_the_tree() {
+        fn errors(node: &serde_json::Value) -> usize {
+            let children = node["children"].as_array().into_iter().flatten();
+            usize::from(node["node_type"] == "ERROR") + children.map(errors).sum::<usize>()
+        }
+        let count = |source: &str| {
+            let tree: serde_json::Value = serde_json::from_str(&process_impl(source)).unwrap();
+            assert!(tree.get("error").is_none(), "{source:?}: {tree}");
+            errors(&tree)
+        };
+        assert_eq!(count("package p\n\nf :: proc(x: int) -> int {\n\ty := x + 1\n\treturn y\n}\n"), 0);
+        for line in ["y := = x", "return 1 2", "@@", "y := foo(1", "x :: {"] {
+            assert!(count(&format!("package p\n\nf :: proc(x: int) -> int {{\n\t{line}\n\treturn y\n}}\n")) > 0, "{line}");
+        }
     }
 
     // -----------------------------------------------------------------------
